@@ -2,15 +2,20 @@ import dataclasses
 import json
 import os
 import socket
+import ssl
 import struct
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 import announcements
+import gateway
 import history
 import network_scanner as ns
+import probes
+import report
 
 
 def host(**values):
@@ -24,18 +29,23 @@ def ntlm_challenge(version, name, flags=0x02000000):
             0, 0, len(info), len(info), 56) + struct.pack("<BBHI", *version, 0) + info)
 
 
-def serve_once(reply):
-    """Listen on a free local port and send one reply to the first connection."""
+def serve_once(reply, connections=1, wait_for_request=False):
+    """Listen on a free local port and answer with the same reply every time."""
     server = socket.create_server(("127.0.0.1", 0))
 
     def run():
-        with server, server.accept()[0] as client:
-            client.sendall(reply)
-            client.settimeout(2)
-            try:
-                client.recv(1024)
-            except OSError:
-                pass
+        with server:
+            for _ in range(connections):
+                with server.accept()[0] as client:
+                    client.settimeout(2)
+                    try:
+                        if not wait_for_request:
+                            client.sendall(reply)
+                        request = client.recv(1024)
+                        if wait_for_request and request.startswith(b"GET"):
+                            client.sendall(reply)
+                    except OSError:
+                        pass
 
     threading.Thread(target=run, daemon=True).start()
     return server.getsockname()[1]
@@ -88,12 +98,12 @@ class Parsing(unittest.TestCase):
 
     def test_ntlm_challenge(self):
         data = ntlm_challenge((10, 0, 19045), "DESK")
-        self.assertEqual(ns.parse_ntlm_challenge(data), ((10, 0, 19045), "DESK"))
+        self.assertEqual(probes.parse_ntlm_challenge(data), ((10, 0, 19045), "DESK"))
 
     def test_ntlm_challenge_missing_or_without_version(self):
-        self.assertIsNone(ns.parse_ntlm_challenge(b"nothing here"))
-        self.assertIsNone(ns.parse_ntlm_challenge(b"NTLMSSP\x00\x02\x00\x00\x00cut"))
-        self.assertIsNone(ns.parse_ntlm_challenge(ntlm_challenge((10, 0, 1), "A", flags=0)))
+        self.assertIsNone(probes.parse_ntlm_challenge(b"nothing here"))
+        self.assertIsNone(probes.parse_ntlm_challenge(b"NTLMSSP\x00\x02\x00\x00\x00cut"))
+        self.assertIsNone(probes.parse_ntlm_challenge(ntlm_challenge((10, 0, 1), "A", flags=0)))
 
 
 VENDOR_LIST = """# comment
@@ -121,27 +131,46 @@ class Manufacturers(unittest.TestCase):
     def test_randomized_mac(self):
         self.assertIn("Private", self.find("da:a1:19:00:00:01"))
 
-    def update(self, content):
+    def update(self, reply, saved=True):
+        """Run an update against a fake server. Return (the request, result, list size)."""
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "vendors.txt")
-            with open(path, "w") as file:
-                file.write(VENDOR_LIST)
-            response = mock.MagicMock()
-            response.__enter__.return_value.read.return_value = content.encode()
-            with mock.patch.object(ns, "VENDOR_FILE", path), \
-                    mock.patch.object(ns.urllib.request, "urlopen", return_value=response):
-                try:
-                    ns.update_vendors()
-                except ValueError:
-                    pass
-                return len(ns.load_vendors())
+            if saved:
+                with open(path, "w") as file:
+                    file.write(VENDOR_LIST)
+            if isinstance(reply, str):
+                response = mock.MagicMock()
+                response.__enter__.return_value.read.return_value = reply.encode()
+                response.__enter__.return_value.headers = {
+                    "Last-Modified": "Fri, 25 Dec 2026 10:40:04 GMT"}
+                reply = [response]
+            with mock.patch.object(ns, "VENDOR_FILE", path), mock.patch("builtins.print"), \
+                    mock.patch.object(ns.urllib.request, "urlopen", side_effect=reply) as opened:
+                vendors = ns.current_vendors()
+                self.modified = os.path.getmtime(path) if os.path.exists(path) else None
+                return opened.call_args.args[0], len(vendors)
 
-    def test_update_replaces_the_list(self):
-        rows = "".join(f"00:{n >> 8:02X}:{n & 255:02X}\tA\tMaker {n}\n" for n in range(12000))
-        self.assertEqual(self.update(rows), 12000)
+    ROWS = "".join(f"00:{n >> 8:02X}:{n & 255:02X}\tA\tMaker {n}\n" for n in range(12000))
 
-    def test_bad_download_keeps_the_old_list(self):
-        self.assertEqual(self.update("<html>Error</html>"), 4)
+    def test_missing_list_is_downloaded(self):
+        request, size = self.update(self.ROWS, saved=False)
+        self.assertEqual(size, 12000)
+        self.assertFalse(request.has_header("If-modified-since"))
+        self.assertEqual(self.modified, 1798195204)
+
+    def test_newer_list_replaces_the_old_one(self):
+        request, size = self.update(self.ROWS)
+        self.assertEqual(size, 12000)
+        self.assertTrue(request.has_header("If-modified-since"))
+
+    def test_old_list_is_kept_when_nothing_newer_is_available(self):
+        unchanged = urllib.error.HTTPError("", 304, "Not Modified", {}, None)
+        for reply in (unchanged, OSError("offline"), "<html>Error</html>"):
+            with self.subTest(reply):
+                self.assertEqual(self.update(reply)[1], 4)
+
+    def test_no_list_and_no_internet(self):
+        self.assertEqual(self.update(OSError("offline"), saved=False)[1], 0)
 
 
 class GuessOs(unittest.TestCase):
@@ -208,6 +237,15 @@ class Discover(unittest.TestCase):
         with mock.patch.object(ns, "arp_lookup", return_value="aa:bb"):
             ns.fill_missing_macs(hosts)
         self.assertEqual([h.mac for h in hosts], ["aa:bb", "cc:dd"])
+
+    def test_mac_the_system_remembers(self):
+        windows = ("Interface: 10.0.0.50 --- 0x4\n  Internet Address  Physical Address  Type\n"
+                   "  10.0.0.63         84-e3-42-00-00-01     dynamic\n")
+        self.assertEqual(ns.parse_arp_table(windows, "10.0.0.63"), "84:e3:42:00:00:01")
+        self.assertIsNone(ns.parse_arp_table(windows, "10.0.0.6"))
+        self.assertEqual(ns.parse_arp_table("? (10.0.0.6) at 4:e3:42:00:00:01 on en0",
+                                            "10.0.0.6"), "04:e3:42:00:00:01")
+        self.assertIsNone(ns.parse_arp_table("No ARP Entries Found.", "10.0.0.6"))
 
     def test_nothing_answers(self):
         self.assertIsNone(self.discover([None, None], [None, None]))
@@ -376,6 +414,129 @@ class History(unittest.TestCase):
                     self.assertEqual(file.read(), content)
 
 
+SERVICE = gateway.Service
+
+
+class GatewayChecks(unittest.TestCase):
+    def assess(self, *services, **values):
+        router = gateway.Gateway("10.0.0.1", 65535, services=list(services), **values)
+        return gateway.assess(router, year=2026)
+
+    def titles(self, *services, **values):
+        return [f"{f.severity}: {f.title}" for f in self.assess(*services, **values).findings]
+
+    def test_default_route_on_windows(self):
+        text = ("  Network Destination  Netmask  Gateway  Interface  Metric\n"
+                "          0.0.0.0          0.0.0.0      10.8.0.1     10.8.0.2     90\n"
+                "          0.0.0.0          0.0.0.0      192.168.0.1  192.168.0.50 25\n")
+        self.assertEqual(gateway.parse_windows_routes(text), "192.168.0.1")
+        self.assertIsNone(gateway.parse_windows_routes("nothing"))
+
+    def test_default_route_on_linux(self):
+        text = ("Iface Destination Gateway Flags\neth0 0000A8C0 00000000 0001\n"
+                "eth0 00000000 0100A8C0 0003\n")
+        self.assertEqual(gateway.parse_linux_routes(text), "192.168.0.1")
+
+    def test_identify_by_banner(self):
+        for reply, name in ((b"SSH-2.0-dropbear_2020.80\r\n", "ssh"),
+                            (b"\xff\xfd\x01", "telnet"), (b"220 FTP ready\r\n", "ftp")):
+            with self.subTest(name):
+                service = gateway.identify_service("127.0.0.1", serve_once(reply))
+                self.assertEqual((service.name, service.recognised), (name, True))
+
+    def test_identify_web_page(self):
+        port = serve_once(b"HTTP/1.1 200 OK\r\nServer: tiny\r\n\r\n<title>My\x1b Router</title>",
+                          3, wait_for_request=True)
+        service = gateway.identify_service("127.0.0.1", port)
+        self.assertEqual((service.name, service.detail), ("http", "title: My Router; server: tiny"))
+
+    def test_identify_https_that_refuses_the_handshake(self):
+        error = ssl.SSLError(1, "refused")
+        error.reason = "SSLV3_ALERT_HANDSHAKE_FAILURE"
+        with mock.patch.object(gateway, "tls_context") as context:
+            context.return_value.wrap_socket.side_effect = error
+            service = gateway.identify_service("127.0.0.1", serve_once(b"", 2))
+        self.assertEqual((service.name, service.encrypted), ("https", True))
+
+    def test_identify_silent_service(self):
+        port = serve_once(b"", 3)
+        self.assertFalse(gateway.identify_service("127.0.0.1", port).recognised)
+
+    def test_findings_are_sorted_by_severity(self):
+        found = self.titles(SERVICE(22, "ssh", "SSH-2.0-dropbear_2020.80"),
+                            SERVICE(80, "http"), SERVICE(2323, "telnet"))
+        self.assertEqual(found[0], "high: Telnet is on (port 2323)")
+        self.assertEqual([t.split(":")[0] for t in found], ["high", "medium", "medium", "low"])
+
+    def test_web_page_that_redirects_to_https_is_fine(self):
+        router = self.assess(SERVICE(80, "http", "redirects to: https://10.0.0.1/"),
+                             SERVICE(443, "https", "TLSv1.3"))
+        self.assertEqual(router.findings, [])
+        self.assertIn("The router's web page uses encryption.", router.passed)
+
+    def test_old_tls(self):
+        self.assertEqual(self.titles(SERVICE(443, "https", "TLSv1.2; title: x")), [])
+        for version in ("TLSv1", "TLSv1.1; title: x"):
+            self.assertEqual(len(self.titles(SERVICE(443, "https", version))), 1)
+
+    def test_software_age(self):
+        for banner, old in (("SSH-2.0-dropbear_2020.80", True), ("dropbear_2025.88", False),
+                            ("SSH-2.0-dropbear", False), ("SSH-2.0-OpenSSH_8.9", True),
+                            ("SSH-2.0-OpenSSH_9.8p1", False), ("SSH-2.0-OpenSSH_10.0", False)):
+            with self.subTest(banner):
+                self.assertEqual(bool(gateway.software_age(banner, 2026)), old)
+
+    def test_upnp_and_nat_pmp(self):
+        found = self.titles(upnp=True, nat_pmp=True, port_mappings=["a", "b"])
+        self.assertEqual(found, ["medium: UPnP is on",
+                                 "medium: 2 ports opened to the internet through UPnP",
+                                 "medium: NAT-PMP is on"])
+
+    def test_unidentified_and_dns(self):
+        router = self.assess(SERVICE(53, "dns", recognised=False),
+                             SERVICE(20001, "unknown", recognised=False))
+        self.assertEqual([f.title for f in router.findings],
+                         ["Unidentified service on port 20001"])
+
+    def test_file_sharing_is_reported_once(self):
+        self.assertEqual(len(self.titles(SERVICE(139, "netbios"), SERVICE(445, "smb"))), 1)
+
+    def test_port_mappings(self):
+        xml = ("<service><serviceType>urn:x:service:WANIPConnection:1</serviceType>"
+               "<controlURL>/ctl</controlURL></service>")
+        self.assertEqual(gateway.port_mapping_control(xml),
+                         ("urn:x:service:WANIPConnection:1", "/ctl"))
+        self.assertIsNone(gateway.port_mapping_control("<service></service>"))
+        entry = ("<NewExternalPort>8080</NewExternalPort><NewProtocol>TCP</NewProtocol>"
+                 "<NewInternalPort>80</NewInternalPort><NewInternalClient>10.0.0.5"
+                 "</NewInternalClient><NewPortMappingDescription>cam</NewPortMappingDescription>")
+        with mock.patch.object(announcements, "fetch", side_effect=[entry, ""]):
+            self.assertEqual(gateway.list_port_mappings("http://10.0.0.1/ctl", "k", "10.0.0.1"),
+                             ["internet port 8080/TCP to 10.0.0.5:80 (cam)"])
+
+    def test_nat_pmp(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+
+            def run():
+                _, client = server.recvfrom(64)
+                server.sendto(b"\x00\x80\x00\x00" + bytes(8), client)
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(gateway.check_nat_pmp("127.0.0.1", server.getsockname()[1]))
+            thread.join(2)
+
+    def test_reports(self):
+        router = self.assess(SERVICE(80, "http", "title: <script>x</script>"))
+        text = gateway.format_report(router)
+        self.assertIn("1. [MEDIUM] The router has an unencrypted web page (port 80)", text)
+        page = report.build_gateway(router, gateway.summary(router), "now",
+                                    gateway.CHECK_YOURSELF, gateway.LIMITS)
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;x", page)
+
+
 class Output(unittest.TestCase):
     def save(self, extension, item):
         with tempfile.TemporaryDirectory() as folder:
@@ -389,6 +550,15 @@ class Output(unittest.TestCase):
 
     def test_csv_disarms_formulas(self):
         self.assertIn("'=cmd", self.save(".csv", host(name="=cmd", ports=[22, 80])))
+
+    def test_discovery(self):
+        for extension, expected in ((".csv", "10.0.0.1,aa:bb,Acme"), (".html", "<td>Acme</td>"),
+                                    (".json", '"manufacturer": "Acme"')):
+            with tempfile.TemporaryDirectory() as folder, self.subTest(extension):
+                path = os.path.join(folder, "out" + extension)
+                ns.save_discovery([host(mac="aa:bb", manufacturer="Acme")], path, ["10.0.0.1"])
+                with open(path, encoding="utf-8") as file:
+                    self.assertIn(expected, file.read())
 
     def test_html_escapes_text_from_devices(self):
         page = self.save(".html", host(name="<script>alert(1)</script>"))

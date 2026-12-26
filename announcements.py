@@ -116,24 +116,25 @@ def parse_location(reply):
     return match.group(1).decode("ascii", "replace") if match else None
 
 
-def fetch(url, ip):
-    """Fetch a device's description, but only from the device that announced it."""
+def fetch(url, ip, body=None, headers=None):
+    """Fetch a page, or post to it, but only on the device that announced it."""
     try:
         parts = urlsplit(url)
         if parts.scheme != "http" or parts.hostname != ip:
             return ""
         connection = http.client.HTTPConnection(ip, parts.port or 80, timeout=2)
         try:
-            connection.request("GET", (parts.path or "/")
-                               + ("?" + parts.query if parts.query else ""))
+            connection.request("POST" if body else "GET", (parts.path or "/")
+                               + ("?" + parts.query if parts.query else ""),
+                               body, headers or {})
             response = connection.getresponse()
-            body, deadline = b"", time.monotonic() + 5
-            while len(body) < 65536 and time.monotonic() < deadline:
+            page, deadline = b"", time.monotonic() + 5
+            while len(page) < 65536 and time.monotonic() < deadline:
                 chunk = response.read1(8192)
                 if not chunk:
                     break
-                body += chunk
-            return body.decode("utf-8", "replace")
+                page += chunk
+            return page.decode("utf-8", "replace")
         finally:
             connection.close()
     except (OSError, ValueError, http.client.HTTPException):

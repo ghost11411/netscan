@@ -23,6 +23,31 @@ python network_scanner.py -o report.html                # also save a web page, 
 
 The web page report can be sorted and searched, and works offline.
 
+### Discover devices
+
+Lists only each live device's IP, MAC address and manufacturer, without checking ports or the OS:
+
+```
+python network_scanner.py --discover
+```
+
+It takes the same targets as a normal scan, and `-o` works too.
+
+### Gateway security report
+
+Finds your router, checks all 65535 TCP ports, identifies the services behind the open ones,
+and reports what to fix, most important first:
+
+```
+python network_scanner.py --gateway
+python network_scanner.py --gateway -o gateway.html     # also save it as a web page or .json
+python network_scanner.py --gateway 192.168.1.1         # if the router isn't found by itself
+```
+
+Add `--quick`, `--full` or `--ports` to check fewer ports. It also checks whether UPnP and
+NAT-PMP let devices open ports to the internet. It never tries passwords or changes settings,
+and it can't show what is open from the internet side.
+
 ### What changed since the last scan
 
 Each scan is compared with the last one of the same addresses. It reports new devices,
@@ -38,14 +63,9 @@ Ports that are often a security problem, such as Telnet, are listed after the re
 
 ### Manufacturers
 
-Each device's manufacturer comes from its MAC address. Download the list once, and again
-whenever you want newer entries. After that, lookups work offline:
-
-```
-python network_scanner.py --update-vendors
-```
-
-The list is Wireshark's and is saved as `mac_vendors.txt` next to the program. Phones often
+Each device's manufacturer comes from its MAC address. Every run checks that Wireshark's list
+is present and up to date, and downloads it first if not (about 3 MB, saved as
+`mac_vendors.txt`). Without internet, the saved list is used. Phones often
 use a made-up MAC address for privacy, shown as `Private (randomized MAC)`. Devices outside
 your local network show no MAC address or manufacturer.
 

@@ -6,6 +6,7 @@ Uses only the Python standard library and needs no administrator rights.
 import argparse
 import csv
 import ctypes
+import http.client
 import ipaddress
 import json
 import os
@@ -15,35 +16,31 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from email.utils import formatdate, parsedate_to_datetime
 
 import announcements
+import gateway
 import history
 import report
 from announcements import printable
+from probes import PORTS, is_open, read_http_server, read_smb, read_ssh_banner
 
 MAX_HOSTS = 4096
 SWEEP_WORKERS = 128
 FINGERPRINT_WORKERS = 16
 PORT_WORKERS = 64  # per host
-CONNECT_TIMEOUT = 1.0
+GATEWAY_WORKERS = 256
+GATEWAY_TIMEOUT = 0.5  # plenty for a device one hop away
 # Windows retries a refused connection for about two seconds before reporting it.
 REFUSED_TIMEOUT = 3.0
 VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
 VENDOR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac_vendors.txt")
 
-PORTS = {
-    21: "ftp", 22: "ssh", 23: "telnet", 53: "dns", 80: "http", 135: "msrpc",
-    139: "netbios", 443: "https", 445: "smb", 515: "lpd", 548: "afp",
-    554: "rtsp", 631: "ipp", 1883: "mqtt", 2375: "docker", 3306: "mysql",
-    3389: "rdp", 5000: "http-alt", 5432: "postgresql", 5555: "adb", 5900: "vnc",
-    6379: "redis", 7000: "airplay", 8009: "cast", 8080: "http-proxy",
-    8443: "https-alt", 9100: "jetdirect", 9200: "elasticsearch", 27017: "mongodb",
-    62078: "ios-sync",
-}
 QUICK_PORTS = (22, 80, 135, 443, 445, 62078)
 FULL_PORTS = sorted({*range(1, 1025), *PORTS})
 RISKY_PORTS = {
@@ -169,6 +166,24 @@ def arp_lookup(ip):
     return None
 
 
+def parse_arp_table(text, ip):
+    match = re.search(rf"(?<![\d.]){re.escape(ip)}(?![\d.])\)?\s+(?:at\s+)?"
+                      r"([0-9a-f]{1,2}(?:[:-][0-9a-f]{1,2}){5})", text, re.IGNORECASE)
+    if not match:
+        return None
+    return ":".join(part.zfill(2) for part in re.split("[:-]", match.group(1).lower()))
+
+
+def remembered_mac(ip):
+    """The MAC address the system noted for a device. Use it only for one that just answered."""
+    command = ["arp", "-a", ip] if os.name == "nt" else ["arp", "-n", ip]
+    try:
+        return parse_arp_table(subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=10).stdout, ip)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def answers_tcp(ip, port):
     """True if the host accepts or actively refuses a connection: both prove it is up."""
     try:
@@ -199,111 +214,6 @@ def discover(ip):
 
 
 # --- Collecting evidence -----------------------------------------------------
-
-def is_open(ip, port):
-    try:
-        socket.create_connection((ip, port), CONNECT_TIMEOUT).close()
-        return True
-    except OSError:
-        return False
-
-
-def read_ssh_banner(ip, port=22):
-    try:
-        with socket.create_connection((ip, port), CONNECT_TIMEOUT) as sock:
-            sock.settimeout(3)
-            first_line = sock.recv(256).split(b"\n")[0]
-    except OSError:
-        return None
-    banner = printable(first_line.decode("ascii", "replace"))
-    return banner if banner.startswith("SSH-") else None
-
-
-def read_http_server(ip, port):
-    request = f"HEAD / HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n".encode()
-    try:
-        with socket.create_connection((ip, port), CONNECT_TIMEOUT) as sock:
-            sock.settimeout(3)
-            sock.sendall(request)
-            reply = sock.recv(4096).decode("latin-1")
-    except OSError:
-        return None
-    match = re.search(r"^server:(.*)$", reply, re.IGNORECASE | re.MULTILINE)
-    return (printable(match.group(1)) or None) if match else None
-
-
-def _der(tag, body):
-    return bytes([tag, len(body)]) + body  # every body here is under 128 bytes
-
-
-def _smb2_packet(command, message_id, body):
-    header = struct.pack("<4sHHIHHIIQIIQ16s", b"\xfeSMB", 64, 0, 0, command, 1,
-                         0, 0, message_id, 0, 0, 0, b"")
-    return struct.pack(">I", len(header) + len(body)) + header + body
-
-
-def _recv_exact(sock, size):
-    data = b""
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-        if not chunk:
-            raise ConnectionError("connection closed early")
-        data += chunk
-    return data
-
-
-def _recv_smb(sock):
-    size = struct.unpack(">I", _recv_exact(sock, 4))[0] & 0xFFFFFF
-    return _recv_exact(sock, min(size, 65536))
-
-
-def parse_ntlm_challenge(data):
-    """Return ((major, minor, build), computer name) from an NTLM challenge, or None."""
-    start = data.find(b"NTLMSSP\x00\x02\x00\x00\x00")
-    if start < 0 or len(data) < start + 56:
-        return None
-    message = data[start:]
-    flags = struct.unpack_from("<I", message, 20)[0]
-    if not flags & 0x02000000:  # the version field is not filled in
-        return None
-    version = struct.unpack_from("<BBH", message, 48)
-    size, _, position = struct.unpack_from("<HHI", message, 40)
-    info = message[position:position + size]
-    name = None
-    while len(info) >= 4:
-        kind, length = struct.unpack_from("<HH", info)
-        if kind == 0:
-            break
-        if kind == 1:
-            name = printable(info[4:4 + length].decode("utf-16-le", "replace")) or None
-        info = info[4 + length:]
-    return version, name
-
-
-def read_smb(ip, port=445):
-    """Start an SMB login, which makes the server state its version, then hang up.
-
-    No user name or password is sent.
-    """
-    negotiate = struct.pack("<HHHHI16sQ4H", 36, 4, 1, 0, 0, os.urandom(16), 0,
-                            0x0202, 0x0210, 0x0300, 0x0302)
-    ntlm = struct.pack("<8sII16s8s", b"NTLMSSP\x00", 1, 0xA2888207, b"",
-                       bytes([10, 0, 0, 0, 0, 0, 0, 15]))
-    mechanism = _der(0xA0, _der(0x30, bytes.fromhex("060a2b06010401823702020a")))
-    token = _der(0xA2, _der(0x04, ntlm))
-    spnego = _der(0x60, bytes.fromhex("06062b0601050502")
-                  + _der(0xA0, _der(0x30, mechanism + token)))
-    login = struct.pack("<HBBIIHHQ", 25, 0, 1, 0, 0, 88, len(spnego), 0) + spnego
-    try:
-        with socket.create_connection((ip, port), CONNECT_TIMEOUT) as sock:
-            sock.settimeout(3)
-            sock.sendall(_smb2_packet(0, 0, negotiate))
-            _recv_smb(sock)
-            sock.sendall(_smb2_packet(1, 1, login))
-            return parse_ntlm_challenge(_recv_smb(sock))
-    except OSError:
-        return None
-
 
 def reverse_name(ip):
     try:
@@ -341,18 +251,46 @@ def load_vendors():
 
 
 def update_vendors():
-    """Download the manufacturer list and return how many entries it has."""
-    request = urllib.request.Request(VENDOR_URL, headers={"User-Agent": "network-scanner"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        text = response.read().decode("utf-8")
-    count = len(parse_vendors(text))
-    if count < 10000:  # an error page or a cut-off file must not replace a good list
-        raise ValueError("the downloaded manufacturer list looks incomplete")
+    """Download the manufacturer list if it is missing or a newer one is out.
+
+    Return True if a list was downloaded.
+    """
+    headers = {"User-Agent": "network-scanner"}
+    if os.path.exists(VENDOR_FILE):
+        # The file carries the date of the online copy, so this asks "anything newer?".
+        headers["If-Modified-Since"] = formatdate(os.path.getmtime(VENDOR_FILE), usegmt=True)
+    try:
+        request = urllib.request.Request(VENDOR_URL, headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            text = response.read().decode("utf-8")
+            modified = response.headers.get("Last-Modified")
+    except urllib.error.HTTPError as error:
+        if error.code == 304:
+            return False
+        raise
+    if len(parse_vendors(text)) < 10000:
+        # An error page or a cut-off file must not replace a good list.
+        raise ValueError("the downloaded list looks incomplete")
     partial = VENDOR_FILE + ".part"
     with open(partial, "w", encoding="utf-8") as file:
         file.write(text)
+    if modified:
+        date = parsedate_to_datetime(modified).timestamp()
+        os.utime(partial, (date, date))
     os.replace(partial, VENDOR_FILE)
-    return count
+    return True
+
+
+def current_vendors():
+    """Bring the manufacturer list up to date, then load it. Works offline too."""
+    try:
+        if update_vendors():
+            print("Downloaded the latest manufacturer list.")
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        fallback = "Using the saved one." if os.path.exists(VENDOR_FILE) \
+            else "Manufacturers won't be shown."
+        print(f"Could not update the manufacturer list ({error}). {fallback}")
+    return load_vendors()
 
 
 def find_manufacturer(mac, vendors):
@@ -514,7 +452,8 @@ def fill_missing_macs(hosts):
     """Ask again for MAC addresses that got lost while the sweep kept the network busy."""
     missing = [host for host in hosts if not host.mac]
     with ThreadPoolExecutor(FINGERPRINT_WORKERS) as pool:
-        for host, mac in zip(missing, pool.map(arp_lookup, [host.ip for host in missing])):
+        for host, mac in zip(missing, pool.map(
+                lambda host: arp_lookup(host.ip) or remembered_mac(host.ip), missing)):
             host.mac = mac
 
 
@@ -533,6 +472,33 @@ def sweep(addresses, vendors, ports, ask_names=True):
     return sorted(hosts, key=lambda host: ipaddress.IPv4Address(host.ip))
 
 
+def discover_devices(addresses, vendors):
+    """Find live devices and their manufacturers, without checking ports or the OS."""
+    found = run_all("Looking for devices", discover, addresses, SWEEP_WORKERS)
+    live = sorted((host for host in found if host),
+                  key=lambda host: ipaddress.IPv4Address(host.ip))
+    fill_missing_macs(live)
+    for host in live:
+        host.manufacturer = find_manufacturer(host.mac, vendors)
+    return live
+
+
+def check_gateway(ip, ports, vendors):
+    """Scan the gateway, identify its services and work out what to fix."""
+    # The common ports get the usual patient check, and the rest a quicker one.
+    states = run_all("Checking ports", lambda port: (port, is_open(
+        ip, port, 1.0 if port in PORTS else GATEWAY_TIMEOUT)), ports, GATEWAY_WORKERS)
+    open_ports = sorted(port for port, state in states if state)
+    mac = arp_lookup(ip)
+    router = gateway.Gateway(ip, len(ports), mac, find_manufacturer(mac, vendors))
+    router.services = sorted(run_all(
+        "Identifying services", lambda port: gateway.identify_service(ip, port),
+        open_ports, 8), key=lambda service: service.port)
+    router.upnp, router.port_mappings = gateway.check_upnp(ip, local_address())
+    router.nat_pmp = gateway.check_nat_pmp(ip)
+    return gateway.assess(router)
+
+
 def find_warnings(hosts):
     return [f"{host.name or host.manufacturer or 'Unknown device'} ({host.ip}) "
             f"port {port}: {RISKY_PORTS[port]}"
@@ -541,6 +507,13 @@ def find_warnings(hosts):
 
 HEADINGS = ("IP", "Name", "MAC", "Manufacturer", "Model", "OS", "Confidence",
             "Open ports", "Evidence")
+
+
+DISCOVER_HEADINGS = ("IP", "MAC", "Manufacturer")
+
+
+def discover_rows(hosts):
+    return [(host.ip, host.mac or "-", host.manufacturer or "-") for host in hosts]
 
 
 def table_rows(hosts):
@@ -554,13 +527,17 @@ def shorten(text, limit=32):
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
+def align(rows):
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+                     for row in rows)
+
+
 def format_table(hosts):
     rows = [tuple(heading.upper() for heading in HEADINGS)]
     for ip, name, mac, maker, model, *rest in table_rows(hosts):
         rows.append((ip, shorten(name), mac, shorten(maker), shorten(model), *rest))
-    widths = [max(len(row[i]) for row in rows) for i in range(len(HEADINGS))]
-    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
-                     for row in rows)
+    return align(rows)
 
 
 def save(hosts, path, targets=(), changes=(), warnings=()):
@@ -587,6 +564,30 @@ def save(hosts, path, targets=(), changes=(), warnings=()):
             writer.writerow({key: "'" + value if isinstance(value, str)
                              and value.startswith(("=", "+", "-", "@")) else value
                              for key, value in record.items()})
+
+
+def save_discovery(hosts, path, targets):
+    rows = discover_rows(hosts)
+    extension = os.path.splitext(path)[1].lower()
+    with open(path, "w", encoding="utf-8", newline="" if extension == ".csv" else None) as file:
+        if extension == ".html":
+            file.write(report.build(DISCOVER_HEADINGS, rows, targets,
+                                    datetime.now().strftime("%Y-%m-%d %H:%M"), (), ()))
+        elif extension == ".json":
+            json.dump([{"ip": h.ip, "mac": h.mac, "manufacturer": h.manufacturer}
+                       for h in hosts], file, indent=2)
+        else:
+            csv.writer(file).writerows([[h.lower() for h in DISCOVER_HEADINGS], *rows])
+
+
+def save_gateway(router, path):
+    with open(path, "w", encoding="utf-8") as file:
+        if path.lower().endswith(".json"):
+            json.dump(asdict(router), file, indent=2)
+        else:
+            file.write(report.build_gateway(router, gateway.summary(router),
+                                            datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                            gateway.CHECK_YOURSELF, gateway.LIMITS))
 
 
 def update_history(targets, hosts, ports):
@@ -617,6 +618,30 @@ def print_list(title, items):
             print(f"  {item}")
 
 
+def run_discover(targets, addresses, vendors, output):
+    print(f"Looking for devices on {', '.join(targets)} ({len(addresses)} addresses)")
+    started = time.monotonic()
+    hosts = discover_devices(addresses, vendors)
+    if hosts:
+        print(align([tuple(h.upper() for h in DISCOVER_HEADINGS), *discover_rows(hosts)]))
+    print(f"{len(hosts)} devices found in {time.monotonic() - started:.1f} seconds")
+    if output:
+        save_discovery(hosts, output, targets)
+        print(f"Saved to {output}")
+
+
+def run_gateway(ip, ports, vendors, output):
+    print(f"Checking {len(ports)} ports on the gateway {ip}. "
+          "All 65535 can take a few minutes.")
+    started = time.monotonic()
+    router = check_gateway(ip, ports, vendors)
+    print("\n" + gateway.format_report(router))
+    print(f"\nFinished in {time.monotonic() - started:.0f} seconds")
+    if output:
+        save_gateway(router, output)
+        print(f"Saved to {output}")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # device names may not fit the console
@@ -635,32 +660,47 @@ def main(argv=None):
     depth.add_argument("--ports", help="check only these ports, for example 22,80,8000-8100")
     parser.add_argument("--no-history", action="store_true",
                         help="don't compare with the last scan or remember this one")
-    parser.add_argument("--update-vendors", action="store_true",
-                        help="download the list of MAC address manufacturers, then exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--discover", action="store_true",
+                      help="only list live devices with their MAC address and manufacturer")
+    mode.add_argument("--gateway", action="store_true",
+                      help="check every TCP port and service on the gateway (router) and report "
+                           "what to fix; give its address as the target if it isn't found")
     args = parser.parse_args(argv)
-    if args.update_vendors:
-        try:
-            print(f"Saved {update_vendors()} manufacturers to {VENDOR_FILE}")
-        except (OSError, ValueError) as error:
-            sys.exit(f"Could not update the manufacturer list: {error}")
-        return
     if args.output and not args.output.lower().endswith((".html", ".csv", ".json")):
         parser.error("--output must end in .html, .csv or .json")
 
+    if args.discover and (args.quick or args.full or args.ports):
+        parser.error("--discover doesn't check ports, so it can't be used with "
+                     "--quick, --full or --ports")
+    if args.gateway and args.output and args.output.lower().endswith(".csv"):
+        parser.error("a gateway report can be saved as .html or .json")
+
     try:
+        if args.gateway and not args.targets:
+            args.targets = [gateway.find_gateway() or parser.error(
+                "no gateway found; give its address, for example --gateway 192.168.1.1")]
         targets = args.targets or [
             str(ipaddress.IPv4Network(local_address() + "/24", strict=False))]
         addresses = list(dict.fromkeys(ip for target in targets for ip in parse_target(target)))
         ports = (parse_ports(args.ports) if args.ports else QUICK_PORTS if args.quick
-                 else FULL_PORTS if args.full else list(PORTS))
+                 else FULL_PORTS if args.full
+                 else range(1, 65536) if args.gateway else list(PORTS))
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
+    if args.gateway and len(addresses) != 1:
+        parser.error("--gateway checks one address")
+
+    vendors = current_vendors()
+    if args.gateway:
+        run_gateway(addresses[0], ports, vendors, args.output)
+        return
+    if args.discover:
+        run_discover(targets, addresses, vendors, args.output)
+        return
     print(f"Scanning {', '.join(targets)} ({len(addresses)} addresses, "
           f"{len(ports)} ports on each live host)")
-    vendors = load_vendors()
-    if not vendors:
-        print("Manufacturers are not shown yet. Run once with --update-vendors to get the list.")
     started = time.monotonic()
     hosts = sweep(addresses, vendors, ports, ask_names=not args.quick)
     if hosts:
