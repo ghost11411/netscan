@@ -75,6 +75,54 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(ns.parse_ntlm_challenge(ntlm_challenge((10, 0, 1), "A", flags=0)))
 
 
+VENDOR_LIST = """# comment
+00:00:0C\tCisco\tCisco Systems, Inc
+B8:27:EB\tRaspberryPiF\tRaspberry Pi Foundation
+00:1B:C5\tIEEERegistra\tIEEE Registration Authority
+00:1B:C5:00:10:00/36\tSmallMaker\tSmall Maker Ltd
+not a prefix\tx\ty
+"""
+
+
+class Manufacturers(unittest.TestCase):
+    def find(self, mac):
+        return ns.find_manufacturer(mac, ns.parse_vendors(VENDOR_LIST))
+
+    def test_lookup(self):
+        self.assertEqual(self.find("b8:27:eb:00:00:01"), "Raspberry Pi Foundation")
+        self.assertIsNone(self.find("00:00:0d:00:00:01"))
+        self.assertIsNone(self.find(None))
+
+    def test_longest_prefix_wins(self):
+        self.assertEqual(self.find("00:1b:c5:00:1f:ff"), "Small Maker Ltd")
+        self.assertEqual(self.find("00:1b:c5:00:2f:ff"), "IEEE Registration Authority")
+
+    def test_randomized_mac(self):
+        self.assertIn("Private", self.find("da:a1:19:00:00:01"))
+
+    def update(self, content):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "vendors.txt")
+            with open(path, "w") as file:
+                file.write(VENDOR_LIST)
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = content.encode()
+            with mock.patch.object(ns, "VENDOR_FILE", path), \
+                    mock.patch.object(ns.urllib.request, "urlopen", return_value=response):
+                try:
+                    ns.update_vendors()
+                except ValueError:
+                    pass
+                return len(ns.load_vendors())
+
+    def test_update_replaces_the_list(self):
+        rows = "".join(f"00:{n >> 8:02X}:{n & 255:02X}\tA\tMaker {n}\n" for n in range(12000))
+        self.assertEqual(self.update(rows), 12000)
+
+    def test_bad_download_keeps_the_old_list(self):
+        self.assertEqual(self.update("<html>Error</html>"), 4)
+
+
 class GuessOs(unittest.TestCase):
     def check(self, expected, confidence, **values):
         name, actual, _ = ns.guess_os(host(**values))

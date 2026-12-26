@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 
@@ -24,6 +25,8 @@ FINGERPRINT_WORKERS = 16
 CONNECT_TIMEOUT = 1.0
 # Windows retries a refused connection for about two seconds before reporting it.
 REFUSED_TIMEOUT = 3.0
+VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
+VENDOR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac_vendors.txt")
 
 PORTS = {
     21: "ftp", 22: "ssh", 23: "telnet", 53: "dns", 80: "http", 135: "msrpc",
@@ -42,6 +45,7 @@ class Host:
     found_by: str
     ttl: int | None = None
     mac: str | None = None
+    manufacturer: str | None = None
     hostname: str | None = None
     ports: list[int] = field(default_factory=list)
     ssh_banner: str | None = None
@@ -278,6 +282,61 @@ def reverse_name(ip):
         return None
 
 
+# --- Manufacturers -----------------------------------------------------------
+
+def parse_vendors(text):
+    """Read Wireshark's list into {(prefix length in bits, prefix): manufacturer}."""
+    vendors = {}
+    for line in text.splitlines():
+        columns = [column.strip() for column in line.split("\t")]
+        if line.startswith("#") or len(columns) < 2:
+            continue
+        prefix, _, bits = columns[0].partition("/")
+        digits = prefix.replace(":", "").replace("-", "")
+        try:
+            size = int(bits) if bits else len(digits) * 4
+            value = int(digits.ljust(12, "0"), 16) >> (48 - size)
+        except ValueError:
+            continue
+        vendors[size, value] = printable(columns[-1])
+    return vendors
+
+
+def load_vendors():
+    try:
+        with open(VENDOR_FILE, encoding="utf-8") as file:
+            return parse_vendors(file.read())
+    except FileNotFoundError:
+        return {}
+
+
+def update_vendors():
+    """Download the manufacturer list and return how many entries it has."""
+    request = urllib.request.Request(VENDOR_URL, headers={"User-Agent": "network-scanner"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        text = response.read().decode("utf-8")
+    count = len(parse_vendors(text))
+    if count < 10000:  # an error page or a cut-off file must not replace a good list
+        raise ValueError("the downloaded manufacturer list looks incomplete")
+    partial = VENDOR_FILE + ".part"
+    with open(partial, "w", encoding="utf-8") as file:
+        file.write(text)
+    os.replace(partial, VENDOR_FILE)
+    return count
+
+
+def find_manufacturer(mac, vendors):
+    if not mac:
+        return None
+    value = int(mac.replace(":", ""), 16)
+    if value >> 40 & 2:  # made up by the device, as phones do for privacy
+        return "Private (randomized MAC)"
+    for size in (36, 28, 24):  # small makers share a 24-bit prefix, so try longest first
+        if (size, value >> (48 - size)) in vendors:
+            return vendors[size, value >> (48 - size)]
+    return None
+
+
 # --- Working out the OS ------------------------------------------------------
 
 def windows_name(version):
@@ -382,19 +441,21 @@ def run_all(label, function, items, workers):
     return results
 
 
-def sweep(addresses):
+def sweep(addresses, vendors):
     found = run_all("Looking for hosts", discover, addresses, SWEEP_WORKERS)
     live = [host for host in found if host]
     hosts = run_all("Detecting OS", fingerprint, live, FINGERPRINT_WORKERS)
+    for host in hosts:
+        host.manufacturer = find_manufacturer(host.mac, vendors)
     return sorted(hosts, key=lambda host: ipaddress.IPv4Address(host.ip))
 
 
 def format_table(hosts):
-    rows = [("IP", "HOSTNAME", "MAC", "OS", "CONFIDENCE", "OPEN PORTS", "EVIDENCE")]
+    rows = [("IP", "HOSTNAME", "MAC", "MANUFACTURER", "OS", "CONFIDENCE", "OPEN PORTS", "EVIDENCE")]
     for host in hosts:
         ports = ", ".join(f"{port}/{PORTS[port]}" for port in host.ports)
-        rows.append((host.ip, host.hostname or "-", host.mac or "-", host.os,
-                     host.confidence, ports or "-", host.evidence))
+        rows.append((host.ip, host.hostname or "-", host.mac or "-",
+                     host.manufacturer or "-", host.os, host.confidence, ports or "-", host.evidence))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
                      for row in rows)
@@ -427,7 +488,15 @@ def main(argv=None):
                         help="CIDR (192.168.1.0/24), range (192.168.1.10-50) or single IP; "
                              "default: the /24 network this computer is on")
     parser.add_argument("-o", "--output", help="also save results to a .json or .csv file")
+    parser.add_argument("--update-vendors", action="store_true",
+                        help="download the list of MAC address manufacturers, then exit")
     args = parser.parse_args(argv)
+    if args.update_vendors:
+        try:
+            print(f"Saved {update_vendors()} manufacturers to {VENDOR_FILE}")
+        except (OSError, ValueError) as error:
+            sys.exit(f"Could not update the manufacturer list: {error}")
+        return
     if args.output and not args.output.lower().endswith((".json", ".csv")):
         parser.error("--output must end in .json or .csv")
 
@@ -438,8 +507,11 @@ def main(argv=None):
         parser.error(str(error))
 
     print(f"Scanning {', '.join(targets)} ({len(addresses)} addresses)")
+    vendors = load_vendors()
+    if not vendors:
+        print("Manufacturers are not shown yet. Run once with --update-vendors to get the list.")
     started = time.monotonic()
-    hosts = sweep(addresses)
+    hosts = sweep(addresses, vendors)
     if hosts:
         print(format_table(hosts))
     print(f"{len(hosts)} live hosts found in {time.monotonic() - started:.1f} seconds")
