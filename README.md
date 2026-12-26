@@ -84,9 +84,3 @@ your local network show no MAC address or manufacturer.
 | none | The host is up but gives nothing to go on |
 
 The result is a best guess. A port forwarded to another machine shows that machine's OS.
-
-## Tests
-
-```
-python -m unittest
-```
