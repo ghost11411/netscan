@@ -18,10 +18,17 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
+
+import announcements
+import history
+import report
+from announcements import printable
 
 MAX_HOSTS = 4096
 SWEEP_WORKERS = 128
 FINGERPRINT_WORKERS = 16
+PORT_WORKERS = 64  # per host
 CONNECT_TIMEOUT = 1.0
 # Windows retries a refused connection for about two seconds before reporting it.
 REFUSED_TIMEOUT = 3.0
@@ -31,9 +38,25 @@ VENDOR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac_vend
 PORTS = {
     21: "ftp", 22: "ssh", 23: "telnet", 53: "dns", 80: "http", 135: "msrpc",
     139: "netbios", 443: "https", 445: "smb", 515: "lpd", 548: "afp",
-    554: "rtsp", 631: "ipp", 3389: "rdp", 5000: "http-alt", 5555: "adb",
-    7000: "airplay", 8009: "cast", 8080: "http-proxy", 9100: "jetdirect",
+    554: "rtsp", 631: "ipp", 1883: "mqtt", 2375: "docker", 3306: "mysql",
+    3389: "rdp", 5000: "http-alt", 5432: "postgresql", 5555: "adb", 5900: "vnc",
+    6379: "redis", 7000: "airplay", 8009: "cast", 8080: "http-proxy",
+    8443: "https-alt", 9100: "jetdirect", 9200: "elasticsearch", 27017: "mongodb",
     62078: "ios-sync",
+}
+QUICK_PORTS = (22, 80, 135, 443, 445, 62078)
+FULL_PORTS = sorted({*range(1, 1025), *PORTS})
+RISKY_PORTS = {
+    21: "FTP sends passwords unencrypted; use SFTP instead",
+    23: "Telnet sends passwords unencrypted; turn it off or use SSH",
+    1883: "MQTT here is unencrypted; check that it needs a password",
+    2375: "the Docker API here is unencrypted and usually gives full control; close it",
+    3389: "Remote Desktop is on; turn it off if you don't use it",
+    5555: "Android debugging (adb) is on; turn it off when not in use",
+    5900: "VNC screen sharing is on; check that it needs a strong password",
+    6379: "Redis is reachable; check that it needs a password",
+    9200: "Elasticsearch is reachable; check that it needs a password",
+    27017: "MongoDB is reachable; check that it needs a password",
 }
 LIVENESS_PORTS = (22, 80, 443, 445)
 HTTP_PORTS = (80, 5000, 7000, 8080)
@@ -46,7 +69,8 @@ class Host:
     ttl: int | None = None
     mac: str | None = None
     manufacturer: str | None = None
-    hostname: str | None = None
+    name: str | None = None
+    model: str | None = None
     ports: list[int] = field(default_factory=list)
     ssh_banner: str | None = None
     http_server: str | None = None
@@ -80,12 +104,23 @@ def parse_target(text):
     return [str(ipaddress.IPv4Address(n)) for n in range(first, last + 1)]
 
 
-def local_network():
-    """The /24 around this computer's main address."""
+def parse_ports(text):
+    """Turn '22,80,8000-8100' into a sorted list of ports."""
+    ports = set()
+    for part in text.split(","):
+        first, _, last = part.strip().partition("-")
+        first, last = int(first), int(last or first)
+        if not 1 <= first <= last <= 65535:
+            raise ValueError(f"bad port or range: {part.strip()}")
+        ports.update(range(first, last + 1))
+    return sorted(ports)
+
+
+def local_address():
+    """This computer's main address."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect(("192.0.2.1", 9))  # picks a route; UDP connect sends nothing
-        address = sock.getsockname()[0]
-    return str(ipaddress.IPv4Network(address + "/24", strict=False))
+        return sock.getsockname()[0]
 
 
 # --- Finding live hosts ------------------------------------------------------
@@ -171,11 +206,6 @@ def is_open(ip, port):
         return True
     except OSError:
         return False
-
-
-def printable(text):
-    """Drop control characters, so a remote banner cannot drive the terminal."""
-    return "".join(c for c in text if c.isprintable()).strip()
 
 
 def read_ssh_banner(ip, port=22):
@@ -357,6 +387,10 @@ def windows_name(version):
     return f"{name} (build {build})"
 
 
+def port_label(port):
+    return f"{port}/{PORTS[port]}" if port in PORTS else str(port)
+
+
 BANNER_RULES = (
     ("for_windows", "Windows"), ("microsoft-iis", "Windows"),
     ("microsoft-httpapi", "Windows"), ("ubuntu", "Linux (Ubuntu)"),
@@ -364,6 +398,32 @@ BANNER_RULES = (
     ("freebsd", "FreeBSD"), ("rosssh", "MikroTik RouterOS"),
     ("cisco", "Cisco IOS"), ("dropbear", "Linux (embedded)"),
     ("airtunes", "Apple (macOS, iOS or tvOS)"),
+)
+
+
+# Text in the manufacturer's name, the OS it suggests, and the confidence.
+MANUFACTURER_RULES = (
+    ("apple", "Apple (macOS, iOS or tvOS)", "medium"),
+    ("raspberry pi", "Linux (Raspberry Pi)", "medium"),
+    ("amazon tech", "Amazon Echo, Fire or Kindle", "medium"),
+    ("tuya", "Smart-home device (embedded)", "medium"),
+    ("espressif", "Smart-home device (embedded)", "medium"),
+    ("sonos", "Sonos speaker (Linux)", "medium"),
+    ("nintendo", "Nintendo console", "medium"),
+    ("sony interactive", "PlayStation", "medium"),
+    ("seiko epson", "Printer", "low"),
+    ("canon inc", "Printer", "low"),
+    ("brother industries", "Printer", "low"),
+    ("samsung elec", "Android or Samsung TV", "low"),
+    ("google", "Android or Google device", "low"),
+    ("xiaomi", "Android or Linux", "low"),
+    ("oneplus", "Android", "low"),
+    ("vivo mobile", "Android", "low"),
+    ("oppo mobile", "Android", "low"),
+    ("motorola mobility", "Android", "low"),
+    ("tp-link", "Network or smart-home device", "low"),
+    ("netgear", "Network or smart-home device", "low"),
+    ("ubiquiti", "Network or smart-home device", "low"),
 )
 
 
@@ -393,6 +453,11 @@ def guess_os(host):
     if 5555 in ports:
         return "Android", "medium", "port 5555 (adb)"
 
+    if host.manufacturer and not (host.ttl and 64 < host.ttl <= 128):  # not a Windows TTL
+        for text, name, confidence in MANUFACTURER_RULES:
+            if host.manufacturer.lower().startswith(text):
+                return name, confidence, f"Manufacturer: {host.manufacturer}"
+
     if host.ttl is not None:
         evidence = f"TTL {host.ttl}"
         if host.ttl <= 64:
@@ -403,11 +468,12 @@ def guess_os(host):
     return "Unknown", "none", "no OS evidence"
 
 
-def fingerprint(host):
+def fingerprint(host, ports, introduction=((None, None), (None, None))):
     """Fill in a live host's ports, banners, name and OS."""
-    with ThreadPoolExecutor(len(PORTS)) as pool:
-        states = pool.map(lambda port: is_open(host.ip, port), PORTS)
-        host.ports = [port for port, state in zip(PORTS, states) if state]
+    (mdns_name, mdns_model), (upnp_name, upnp_model) = introduction
+    with ThreadPoolExecutor(min(PORT_WORKERS, len(ports))) as pool:
+        states = pool.map(lambda port: is_open(host.ip, port), ports)
+        host.ports = [port for port, state in zip(ports, states) if state]
     if 22 in host.ports:
         host.ssh_banner = read_ssh_banner(host.ip)
     for port in HTTP_PORTS:
@@ -418,8 +484,11 @@ def fingerprint(host):
         smb = read_smb(host.ip)
         if smb:
             host.smb_version, smb_name = smb
-    host.hostname = reverse_name(host.ip) or smb_name
     host.os, host.confidence, host.evidence = guess_os(host)
+    if host.os.startswith("Windows"):
+        upnp_model = None  # on a PC this describes some program, not the computer
+    host.name = mdns_name or reverse_name(host.ip) or smb_name or upnp_name
+    host.model = mdns_model or upnp_model
     return host
 
 
@@ -441,29 +510,69 @@ def run_all(label, function, items, workers):
     return results
 
 
-def sweep(addresses, vendors):
+def fill_missing_macs(hosts):
+    """Ask again for MAC addresses that got lost while the sweep kept the network busy."""
+    missing = [host for host in hosts if not host.mac]
+    with ThreadPoolExecutor(FINGERPRINT_WORKERS) as pool:
+        for host, mac in zip(missing, pool.map(arp_lookup, [host.ip for host in missing])):
+            host.mac = mac
+
+
+def sweep(addresses, vendors, ports, ask_names=True):
     found = run_all("Looking for hosts", discover, addresses, SWEEP_WORKERS)
     live = [host for host in found if host]
-    hosts = run_all("Detecting OS", fingerprint, live, FINGERPRINT_WORKERS)
-    for host in hosts:
+    introduced = {}
+    if ask_names:
+        introduced = announcements.collect([host.ip for host in live], local_address(),
+                                           multicast=any(host.mac for host in live))
+    fill_missing_macs(live)
+    for host in live:
         host.manufacturer = find_manufacturer(host.mac, vendors)
+    hosts = run_all("Detecting OS", lambda host: fingerprint(
+        host, ports, *filter(None, [introduced.get(host.ip)])), live, FINGERPRINT_WORKERS)
     return sorted(hosts, key=lambda host: ipaddress.IPv4Address(host.ip))
 
 
+def find_warnings(hosts):
+    return [f"{host.name or host.manufacturer or 'Unknown device'} ({host.ip}) "
+            f"port {port}: {RISKY_PORTS[port]}"
+            for host in hosts for port in host.ports if port in RISKY_PORTS]
+
+
+HEADINGS = ("IP", "Name", "MAC", "Manufacturer", "Model", "OS", "Confidence",
+            "Open ports", "Evidence")
+
+
+def table_rows(hosts):
+    return [(host.ip, host.name or "-", host.mac or "-", host.manufacturer or "-",
+             host.model or "-", host.os, host.confidence,
+             ", ".join(map(port_label, host.ports)) or "-", host.evidence)
+            for host in hosts]
+
+
+def shorten(text, limit=32):
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
 def format_table(hosts):
-    rows = [("IP", "HOSTNAME", "MAC", "MANUFACTURER", "OS", "CONFIDENCE", "OPEN PORTS", "EVIDENCE")]
-    for host in hosts:
-        ports = ", ".join(f"{port}/{PORTS[port]}" for port in host.ports)
-        rows.append((host.ip, host.hostname or "-", host.mac or "-",
-                     host.manufacturer or "-", host.os, host.confidence, ports or "-", host.evidence))
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    rows = [tuple(heading.upper() for heading in HEADINGS)]
+    for ip, name, mac, maker, model, *rest in table_rows(hosts):
+        rows.append((ip, shorten(name), mac, shorten(maker), shorten(model), *rest))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(HEADINGS))]
     return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
                      for row in rows)
 
 
-def save(hosts, path):
+def save(hosts, path, targets=(), changes=(), warnings=()):
     records = [asdict(host) for host in hosts]
-    if path.lower().endswith(".json"):
+    extension = os.path.splitext(path)[1].lower()
+    if extension == ".html":
+        page = report.build(HEADINGS, table_rows(hosts), targets,
+                            datetime.now().strftime("%Y-%m-%d %H:%M"), changes, warnings)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(page)
+        return
+    if extension == ".json":
         with open(path, "w", encoding="utf-8") as file:
             json.dump(records, file, indent=2)
         return
@@ -480,14 +589,52 @@ def save(hosts, path):
                              for key, value in record.items()})
 
 
+def update_history(targets, hosts, ports):
+    """Compare with the last scan of the same targets, print and return the changes."""
+    path = history.history_path(targets)
+    try:
+        devices = history.load(path)
+        changes, updated = history.compare(devices, hosts, ports)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        print(f"\nCould not read the scan history in {path}. "
+              "Move or delete that file to start a new one.")
+        return []
+    if not devices:
+        print("\nFirst scan of these addresses. The next one will show what changed.")
+    elif changes:
+        print_list("Changes since the last scan", changes)
+    else:
+        print("\nNo changes since the last scan.")
+    if updated:
+        history.save(path, updated)
+    return changes
+
+
+def print_list(title, items):
+    if items:
+        print(f"\n{title}:")
+        for item in items:
+            print(f"  {item}")
+
+
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")  # device names may not fit the console
     parser = argparse.ArgumentParser(
         description="Find live hosts on a network and detect their operating systems.",
         epilog="Only scan networks you own or have permission to scan.")
     parser.add_argument("targets", nargs="*", metavar="target",
                         help="CIDR (192.168.1.0/24), range (192.168.1.10-50) or single IP; "
                              "default: the /24 network this computer is on")
-    parser.add_argument("-o", "--output", help="also save results to a .json or .csv file")
+    parser.add_argument("-o", "--output", help="also save results to a .html, .csv or .json file")
+    depth = parser.add_mutually_exclusive_group()
+    depth.add_argument("--quick", action="store_true",
+                       help="check only a few ports and skip asking devices for their names")
+    depth.add_argument("--full", action="store_true",
+                       help="check ports 1-1024 as well as the usual ones")
+    depth.add_argument("--ports", help="check only these ports, for example 22,80,8000-8100")
+    parser.add_argument("--no-history", action="store_true",
+                        help="don't compare with the last scan or remember this one")
     parser.add_argument("--update-vendors", action="store_true",
                         help="download the list of MAC address manufacturers, then exit")
     args = parser.parse_args(argv)
@@ -497,26 +644,33 @@ def main(argv=None):
         except (OSError, ValueError) as error:
             sys.exit(f"Could not update the manufacturer list: {error}")
         return
-    if args.output and not args.output.lower().endswith((".json", ".csv")):
-        parser.error("--output must end in .json or .csv")
+    if args.output and not args.output.lower().endswith((".html", ".csv", ".json")):
+        parser.error("--output must end in .html, .csv or .json")
 
     try:
-        targets = args.targets or [local_network()]
+        targets = args.targets or [
+            str(ipaddress.IPv4Network(local_address() + "/24", strict=False))]
         addresses = list(dict.fromkeys(ip for target in targets for ip in parse_target(target)))
+        ports = (parse_ports(args.ports) if args.ports else QUICK_PORTS if args.quick
+                 else FULL_PORTS if args.full else list(PORTS))
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
-    print(f"Scanning {', '.join(targets)} ({len(addresses)} addresses)")
+    print(f"Scanning {', '.join(targets)} ({len(addresses)} addresses, "
+          f"{len(ports)} ports on each live host)")
     vendors = load_vendors()
     if not vendors:
         print("Manufacturers are not shown yet. Run once with --update-vendors to get the list.")
     started = time.monotonic()
-    hosts = sweep(addresses, vendors)
+    hosts = sweep(addresses, vendors, ports, ask_names=not args.quick)
     if hosts:
         print(format_table(hosts))
     print(f"{len(hosts)} live hosts found in {time.monotonic() - started:.1f} seconds")
+    warnings = find_warnings(hosts)
+    print_list("Warnings", warnings)
+    changes = [] if args.no_history else update_history(targets, hosts, ports)
     if args.output:
-        save(hosts, args.output)
+        save(hosts, args.output, targets, changes, warnings)
         print(f"Saved to {args.output}")
 
 

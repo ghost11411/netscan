@@ -8,11 +8,33 @@ Only scan networks you own or have permission to scan.
 ## Usage
 
 ```
-python network_scanner.py                              # the /24 network this computer is on
-python network_scanner.py 192.168.1.0/24               # a network
-python network_scanner.py 192.168.1.10-50 10.0.0.5     # a range and a single address
-python network_scanner.py 192.168.1.0/24 -o hosts.csv  # also save as .csv or .json
+python network_scanner.py                               # the /24 network this computer is on
+python network_scanner.py 192.168.1.0/24                # a network
+python network_scanner.py 192.168.1.10-50 10.0.0.5      # a range and a single address
+python network_scanner.py -o report.html                # also save a web page, .csv or .json
 ```
+
+| Option | Ports checked on each live host |
+|--------|---------------------------------|
+| (none) | 30 common ports |
+| `--quick` | 6 ports, and devices aren't asked for their names |
+| `--full` | 1-1024 as well as the common ones |
+| `--ports 22,80,8000-8100` | only the ones you list |
+
+The web page report can be sorted and searched, and works offline.
+
+### What changed since the last scan
+
+Each scan is compared with the last one of the same addresses. It reports new devices,
+devices that left or came back, and changes to addresses, ports and operating systems.
+The history stays on this computer in the `history` folder. Use `--no-history` to skip it.
+
+A phone with a randomized MAC address can show up as new if it changes that address.
+Sleeping devices can show as "Not seen this time".
+
+### Warnings
+
+Ports that are often a security problem, such as Telnet, are listed after the results.
 
 ### Manufacturers
 
@@ -31,13 +53,14 @@ your local network show no MAC address or manufacturer.
 
 1. **Sweep:** pings every address, asks for its MAC address (ARP), and tries a few
    common TCP ports, so hosts that block ping still show up.
-2. **OS detection:** checks common ports on each live host and uses the best evidence it finds.
+2. **Names:** asks devices to introduce themselves over mDNS and UPnP, which can give a name and model.
+3. **OS detection:** checks common ports on each live host and uses the best evidence it finds.
 
 | Confidence | Evidence |
 |------------|----------|
 | high | Windows version reported over SMB, or an SSH or web server banner that names the OS |
-| medium | Ports typical of one system, such as Windows RPC, iPhone sync or printing |
-| low | Mostly the ping reply's TTL, which only separates broad families |
+| medium | Ports typical of one system, such as Windows RPC or iPhone sync, or a manufacturer that makes one kind of device |
+| low | A manufacturer that makes many kinds of device, or the ping reply's TTL, which only separates broad families |
 | none | The host is up but gives nothing to go on |
 
 The result is a best guess. A port forwarded to another machine shows that machine's OS.

@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import socket
@@ -7,6 +8,8 @@ import threading
 import unittest
 from unittest import mock
 
+import announcements
+import history
 import network_scanner as ns
 
 
@@ -54,6 +57,24 @@ class Targets(unittest.TestCase):
         for text in ("hello", "10.0.0.300", "10.0.0.9-3", "10.0.0.0/8", "10.0.0.1-999", ""):
             with self.subTest(text), self.assertRaises(ValueError):
                 ns.parse_target(text)
+
+
+class Ports(unittest.TestCase):
+    def test_lists_and_ranges(self):
+        self.assertEqual(ns.parse_ports("443, 22,80-82"), [22, 80, 81, 82, 443])
+
+    def test_bad_ports(self):
+        for text in ("", "http", "0", "70000", "90-80", "22,"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                ns.parse_ports(text)
+
+    def test_warnings(self):
+        found = ns.find_warnings([host(name="router", ports=[22, 23])])
+        self.assertEqual(len(found), 1)
+        self.assertIn("router (10.0.0.1) port 23", found[0])
+
+    def test_every_risky_port_is_scanned_by_default(self):
+        self.assertLessEqual(set(ns.RISKY_PORTS), set(ns.PORTS))
 
 
 class Parsing(unittest.TestCase):
@@ -153,6 +174,15 @@ class GuessOs(unittest.TestCase):
         self.check("Windows", "low", ttl=120)
         self.check("Network or smart-home", "low", ttl=254)
 
+    def test_manufacturer_beats_ttl_alone(self):
+        self.check("Apple", "medium", ttl=64, manufacturer="Apple, Inc.")
+        self.check("Raspberry Pi", "medium", manufacturer="Raspberry Pi Foundation")
+
+    def test_manufacturer_does_not_beat_stronger_evidence(self):
+        self.check("Debian", "high", ttl=64, manufacturer="Raspberry Pi Foundation",
+                   ssh_banner="SSH-2.0-OpenSSH_10.0p2 Debian-7")
+        self.check("Windows", "low", ttl=128, manufacturer="Samsung Electronics Co.,Ltd")
+
     def test_no_evidence(self):
         self.check("Unknown", "none")
 
@@ -172,6 +202,12 @@ class Discover(unittest.TestCase):
 
     def test_device_that_wakes_up_for_the_second_try(self):
         self.assertEqual(self.discover([None, 64], [None, None]).ttl, 64)
+
+    def test_missed_mac_is_asked_for_again(self):
+        hosts = [host(), host(mac="cc:dd")]
+        with mock.patch.object(ns, "arp_lookup", return_value="aa:bb"):
+            ns.fill_missing_macs(hosts)
+        self.assertEqual([h.mac for h in hosts], ["aa:bb", "cc:dd"])
 
     def test_nothing_answers(self):
         self.assertIsNone(self.discover([None, None], [None, None]))
@@ -197,6 +233,149 @@ class Probes(unittest.TestCase):
         self.assertTrue(ns.answers_tcp("127.0.0.1", port))
 
 
+def dns_name(*labels):
+    return b"".join(bytes([len(x.encode())]) + x.encode() for x in labels) + b"\0"
+
+
+def dns_record(owner, kind, data):
+    return owner + struct.pack(">HHIH", kind, 1, 120, len(data)) + data
+
+
+def dns_reply(*records):
+    return struct.pack(">6H", 0, 0x8400, 0, len(records), 0, 0) + b"".join(records)
+
+
+class Announcements(unittest.TestCase):
+    def describe(self, *records):
+        return announcements.describe_mdns(announcements.parse_mdns(dns_reply(*records)))
+
+    def test_cast_device_uses_its_friendly_name(self):
+        service = dns_name("_googlecast", "_tcp", "local")
+        instance = dns_name("Chromecast-1a2b", "_googlecast", "_tcp", "local")
+        text = b"".join(bytes([len(x)]) + x for x in (b"fn=Bedroom TV", b"md=Chromecast"))
+        self.assertEqual(self.describe(dns_record(service, 12, instance),
+                                       dns_record(instance, 16, text)),
+                         ("Bedroom TV", "Chromecast"))
+
+    def test_compressed_names_and_raop_prefix(self):
+        service = dns_name("_raop", "_tcp", "local")
+        pointer = b"\x0cAABB@Kitchen\xc0\x0c"
+        self.assertEqual(self.describe(dns_record(service, 12, pointer)), ("Kitchen", None))
+
+    def test_malformed_replies(self):
+        looping = dns_reply(dns_record(b"\xc0\x0c", 12, b"\xc0\x0c"))
+        for data in (b"", b"junk", looping, dns_reply(b"\x05ab")):
+            with self.subTest(data):
+                self.assertEqual(announcements.parse_mdns(data), [])
+
+    def test_query_asks_about_every_service(self):
+        query = announcements.mdns_query()
+        self.assertEqual(struct.unpack_from(">H", query, 4)[0], len(announcements.SERVICES))
+        self.assertEqual(announcements.parse_mdns(query), [])
+
+    def test_upnp_description(self):
+        xml = ("<friendlyName>Tom &amp; Jo TV</friendlyName>"
+               "<modelName>Bravia</modelName><modelNumber>X90</modelNumber>")
+        self.assertEqual(announcements.describe_upnp(xml), ("Tom & Jo TV", "Bravia X90"))
+        self.assertEqual(announcements.describe_upnp("<html>"), (None, None))
+
+    def test_location(self):
+        reply = b"HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.1:80/d.xml\r\n\r\n"
+        self.assertEqual(announcements.parse_location(reply), "http://10.0.0.1:80/d.xml")
+
+    def test_description_only_comes_from_the_device_itself(self):
+        with mock.patch.object(announcements.http.client, "HTTPConnection") as connection:
+            for url in ("http://10.0.0.2/", "https://10.0.0.1/", "file:///x", "http://[bad"):
+                self.assertEqual(announcements.fetch(url, "10.0.0.1"), "")
+            connection.assert_not_called()
+
+    def test_fetch(self):
+        port = serve_once(b"HTTP/1.0 200 OK\r\n\r\n<x/>")
+        self.assertEqual(announcements.fetch(f"http://127.0.0.1:{port}/", "127.0.0.1"), "<x/>")
+
+
+class History(unittest.TestCase):
+    def setUp(self):
+        self.router = ns.Host("10.0.0.1", "ping", mac="aa", name="router", ports=[80],
+                              os="Linux", confidence="high")
+        _, self.known = history.compare({}, [self.router], [22, 80], "day 1")
+
+    def changes(self, *hosts, ports=(22, 80)):
+        return history.compare(self.known, hosts, ports, "day 2")[0]
+
+    def changed_router(self, **values):
+        return dataclasses.replace(self.router, **values)
+
+    def test_first_scan_reports_nothing(self):
+        self.assertEqual(history.compare({}, [self.router], [80])[0], [])
+
+    def test_same_again(self):
+        self.assertEqual(self.changes(self.router), [])
+
+    def test_new_device(self):
+        found = self.changes(self.router, ns.Host("10.0.0.9", "ping", mac="bb"))
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].startswith("NEW DEVICE: Unknown device (10.0.0.9)"))
+
+    def test_missing_then_back(self):
+        changes, gone = history.compare(self.known, [], [80], "day 2")
+        self.assertIn("Not seen this time: router", changes[0])
+        self.assertEqual(history.compare(gone, [], [80], "day 3")[0], [])
+        back, now = history.compare(gone, [self.router], [80], "day 4")
+        self.assertIn("Back: router (10.0.0.1), last seen day 1", back[0])
+        self.assertEqual(now["aa"]["first_seen"], "day 1")
+
+    def test_new_address_is_the_same_device(self):
+        found = self.changes(self.changed_router(ip="10.0.0.7"))
+        self.assertEqual(found, ["New address: router (10.0.0.7) was 10.0.0.1"])
+
+    def test_missing_mac_is_not_a_new_device(self):
+        self.assertEqual(self.changes(self.changed_router(mac=None)), [])
+
+    def test_mac_found_later_is_not_a_new_device(self):
+        _, known = history.compare({}, [self.changed_router(mac=None)], [22, 80], "day 1")
+        changes, now = history.compare(known, [self.router], [22, 80], "day 2")
+        self.assertEqual(changes, [])
+        self.assertEqual(list(now), ["aa"])
+
+    def test_ports_and_os(self):
+        found = self.changes(self.changed_router(ports=[22], os="FreeBSD"))
+        self.assertEqual([line.split(":")[0] for line in found],
+                         ["Ports opened", "Ports closed", "OS changed"])
+
+    def test_a_quick_scan_does_not_close_ports_it_skipped(self):
+        changes, now = history.compare(self.known, [self.changed_router(ports=[])], [22], "x")
+        self.assertEqual(changes, [])
+        self.assertEqual(now["aa"]["ports"], [80])
+
+    def test_a_deeper_scan_does_not_report_ports_as_newly_opened(self):
+        self.assertEqual(self.changes(self.changed_router(ports=[80, 9000]),
+                                      ports=(22, 80, 9000)), [])
+
+    def test_one_mac_with_two_addresses(self):
+        both = [self.router, self.changed_router(ip="10.0.0.2")]
+        self.assertEqual(len(history.compare({}, both, [80])[1]), 2)
+
+    def test_save_and_load(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(history, "FOLDER", os.path.join(folder, "history")):
+            path = history.history_path(["10.0.0.0/24"])
+            self.assertEqual(history.load(path), {})
+            history.save(path, self.known)
+            self.assertEqual(history.load(path), self.known)
+
+    def test_damaged_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(history, "FOLDER", folder), mock.patch("builtins.print"):
+            path = history.history_path(["10.0.0.1"])
+            for content in ("{cut", "[]", '{"a": 1}'):
+                with open(path, "w") as file:
+                    file.write(content)
+                self.assertEqual(ns.update_history(["10.0.0.1"], [self.router], [80]), [])
+                with open(path) as file:
+                    self.assertEqual(file.read(), content)
+
+
 class Output(unittest.TestCase):
     def save(self, extension, item):
         with tempfile.TemporaryDirectory() as folder:
@@ -209,7 +388,12 @@ class Output(unittest.TestCase):
         self.assertEqual(json.loads(self.save(".json", host(ports=[22])))[0]["ports"], [22])
 
     def test_csv_disarms_formulas(self):
-        self.assertIn("'=cmd", self.save(".csv", host(hostname="=cmd", ports=[22, 80])))
+        self.assertIn("'=cmd", self.save(".csv", host(name="=cmd", ports=[22, 80])))
+
+    def test_html_escapes_text_from_devices(self):
+        page = self.save(".html", host(name="<script>alert(1)</script>"))
+        self.assertNotIn("<script>alert", page)
+        self.assertIn("&lt;script&gt;alert", page)
 
     def test_table_with_missing_fields(self):
         self.assertIn("10.0.0.1", ns.format_table([host()]))
