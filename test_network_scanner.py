@@ -492,6 +492,14 @@ class GatewayChecks(unittest.TestCase):
                                  "medium: 2 ports opened to the internet through UPnP",
                                  "medium: NAT-PMP is on"])
 
+    def test_upnp_server_that_ignores_discovery_is_not_called_good(self):
+        reply = b"HTTP/1.1 404 Not Found\r\nServer: Linux/4.4, UPnP/1.0\r\n\r\n"
+        port = serve_once(reply, 3, wait_for_request=True)
+        service = gateway.identify_service("127.0.0.1", port)
+        router = self.assess(service)
+        self.assertEqual([f.title for f in router.findings], [f"UPnP may be on (port {port})"])
+        self.assertFalse(any("UPnP" in line for line in router.passed))
+
     def test_unidentified_and_dns(self):
         router = self.assess(SERVICE(53, "dns", recognised=False),
                              SERVICE(20001, "unknown", recognised=False))

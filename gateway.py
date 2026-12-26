@@ -168,7 +168,7 @@ def identify_service(ip, port):
         with connect(ip, port) as sock:
             details = http_details(sock, ip)
             if details is not None:
-                return Service(port, "http", details)
+                return Service(port, "upnp" if "upnp/" in details.lower() else "http", details)
     except OSError:
         pass
     return Service(port, PORTS.get(port, "unknown"), recognised=False)
@@ -371,8 +371,13 @@ def assess(gateway, year=None):
             add("medium", f"{count} port{plural(gateway.port_mappings)} opened to the internet "
                 "through UPnP", "Open now: " + "; ".join(gateway.port_mappings) + ".",
                 "Remove any you don't recognise, and check the device each one points to.")
+    elif server := named("upnp"):
+        add("medium", f"UPnP may be on ({port_list(server)})",
+            "The router runs a UPnP server but didn't say whether it is in use. If it is, any "
+            "device or program on the network can open a port to the internet without asking.",
+            "Look for UPnP in the router's settings, often under NAT forwarding, and turn it off.")
     else:
-        passed.append("The router didn't answer UPnP requests to open ports.")
+        passed.append("No UPnP service was found.")
     if gateway.nat_pmp:
         add("medium", "NAT-PMP is on",
             "Like UPnP, it lets devices open ports to the internet without asking.",
